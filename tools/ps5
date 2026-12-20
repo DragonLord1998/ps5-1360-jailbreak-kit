@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""ps5 — lean control for the 13.60 console.
+
+  ps5 status    ports, boot chain, payloads, running game
+  ps5 lean      write the minimal boot chain, delete superseded payloads
+  ps5 verify    is the PPR patch live? (the only check that matters for FPKG)
+  ps5 logs      filtered kernel log
+
+Env: PS5_IP (default 192.168.1.180)
+Stdlib only.
+"""
+
+import ftplib
+import json
+import os
+import socket
+import sys
+import urllib.request
+
+IP = os.environ.get("PS5_IP", "192.168.1.180")
+FTP_PORT = 2121
+PORTS = [(2121, "ftpsrv"), (8084, "payload-mgr"), (8844, "pkg-mgr"),
+         (8097, "kraken"), (10101, "shadowmount+")]
+
+# The whole boot chain. kstuff must come first: its PPR patch only installs
+# on a clean kernel. SMP carries backport redirects and folder-library mounts.
+CHAIN = ["kstuff115.elf", "!2000", "shadowmountplus.elf", "!2000", "pldmgr.elf"]
+
+# Superseded or one-shot payloads. Everything here is either replaced, already
+# installed, or a 4-byte stub. The keeper set is: kstuff115, shadowmountplus,
+# pldmgr, ftpsrv, pkgmanager, kstuff_test2a (fallback).
+JUNK = ["webkit-autoloader-installer", "kstuff", "tiny", "ppr", "kstuff_test4"]
+
+
+def port_open(port, timeout=1.5):
+    s = socket.socket()
+    s.settimeout(timeout)
+    try:
+        return s.connect_ex((IP, port)) == 0
+    finally:
+        s.close()
+
+
+def ftp():
+    f = ftplib.FTP()
+    f.connect(IP, FTP_PORT, timeout=8)
+    f.login("anonymous", "anonymous")
+    return f
+
+
+def smp(path, payload=None):
+    url = f"http://{IP}:10101/api/v1/{path}"
+    data = json.dumps(payload or {}).encode()
+    req = urllib.request.Request(url, data=data,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.load(r)
+
+
+def kernel_log():
+    return smp("kernel-log").get("content", "")
+
+
+def cmd_status():
+    print(f"console {IP}")
+    for port, name in PORTS:
+        print(f"  {port:<6} {name:<12} {'up' if port_open(port) else 'down'}")
+
+    try:
+        f = ftp()
+        lines = []
+        f.retrlines("RETR /data/ps5_autoloader/autoload.txt", lines.append)
+        f.quit()
+        print("  boot chain: " + " -> ".join(x for x in lines if x and not x.startswith("!")))
+    except Exception as e:
+        print(f"  boot chain: unreadable ({e})")
+
+    try:
+        games = smp("games").get("games", [])
+        print(f"  library:    {len(games)} titles")
+    except Exception:
+        print("  library:    SMP not answering (payload not loaded?)")
+
+    try:
+        running = json.load(urllib.request.urlopen(f"http://{IP}:8097/api/state", timeout=5)).get("running") or []
+        print(f"  running:    {running or 'nothing'}")
+    except Exception:
+        pass
+
+
+def _delete(f, path):
+    """This ftpsrv answers DELE with 226, which ftplib treats as an error."""
+    try:
+        f.delete(path)
+        return True
+    except ftplib.error_perm as e:
+        return "226" in str(e)
+    except ftplib.error_reply as e:
+        return "226" in str(e)
+
+
+def cmd_lean():
+    body = "\n".join(CHAIN) + "\n"
+    f = ftp()
+    import io
+    f.storbinary("STOR /data/ps5_autoloader/autoload.txt", io.BytesIO(body.encode()))
+    print("boot chain written:")
+    for x in CHAIN:
+        print("  " + x)
+
+    for name in JUNK:
+        path = f"/data/pldmgr/payloads/local/{name}"
+        try:
+            files = []
+            f.retrlines(f"LIST {path}", files.append)
+            for line in files:
+                fn = line.split()[-1]
+                if fn not in (".", ".."):
+                    _delete(f, f"{path}/{fn}")
+            try:
+                f.rmd(path)
+            except (ftplib.error_perm, ftplib.error_reply) as e:
+                if "226" not in str(e) and "250" not in str(e):
+                    raise
+            print(f"  removed payload: {name}")
+        except ftplib.error_perm as e:
+            if "550" not in str(e):
+                print(f"  skipped {name}: {e}")
+        except ftplib.error_reply as e:
+            print(f"  skipped {name}: {e}")
+
+    # the old 1.11 ELF next to the chain is a foot-gun, not a fallback
+    for stale in ("/data/ps5_autoloader/kstuff.elf",):
+        if _delete(f, stale):
+            print(f"  removed stale: {stale}")
+    f.quit()
+    print("lean chain in place — reboot, tap the autoloader tile, play.")
+
+
+def cmd_verify():
+    try:
+        log = kernel_log()
+    except Exception as e:
+        print(f"kernel log unavailable: {e}")
+        sys.exit(2)
+
+    bad = [l for l in log.splitlines() if "sceFsMountPprPkg() ret" in l and "ret = 0" not in l]
+    good = [l for l in log.splitlines() if "manager: state=1000" in l or "Worker check passed" in l]
+    stuck = [l for l in log.splitlines() if "resident probe return=0" in l]
+
+    if good:
+        print("PPR patch: installed (A53 plaintext live)")
+        for l in good[-2:]:
+            print("  " + l.strip()[:150])
+    elif stuck:
+        print("PPR patch: BLOCKED by an older resident kstuff — full restart, then autoload")
+    elif bad:
+        print("PPR patch: not active — FPKG will fail at launch")
+        for l in bad[-2:]:
+            print("  " + l.strip()[:150])
+    else:
+        # Ring buffer may have rolled past the patch lines (a running game is
+        # proof enough: a pkg title cannot exec without PPR).
+        try:
+            running = json.load(urllib.request.urlopen(
+                f"http://{IP}:8097/api/state", timeout=5)).get("running") or []
+        except Exception:
+            running = []
+        if running:
+            print(f"PPR patch: live (proof: {', '.join(running)} is running)")
+        else:
+            print("PPR patch: no evidence yet in the ring buffer "
+                  "(booted since? run the autoloader)")
+
+
+def cmd_logs():
+    try:
+        log = kernel_log()
+    except Exception as e:
+        print(f"kernel log unavailable: {e}")
+        sys.exit(2)
+    keys = ("kstuff", "ppr", "sceFsMountPprPkg", "LaunchFlowError", "PFS")
+    for line in log.splitlines():
+        if any(k.lower() in line.lower() for k in keys) and "FMEM" not in line:
+            print(line.strip()[:200])
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    fn = {"status": cmd_status, "lean": cmd_lean,
+          "verify": cmd_verify, "logs": cmd_logs}.get(cmd)
+    if not fn:
+        print(__doc__)
+        sys.exit(1)
+    fn()
+
+
+if __name__ == "__main__":
+    main()
